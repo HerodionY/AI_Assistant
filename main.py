@@ -1,11 +1,12 @@
+import os
+import subprocess
+import asyncio
+import uvicorn
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
-import uvicorn
 from google import genai
 from google.genai import types
-import os
-import asyncio
 from dotenv import load_dotenv
 
 
@@ -15,143 +16,186 @@ load_dotenv()
 # Jika masih error 'expired', pastikan menyalin tepat tanpa spasi.
 GEMINI_API_KEY = os.getenv("ENCRYPTION_KEY")
 
-# Inisialisasi Client (SDK baru v1.0+)
-client = genai.Client(api_key=GEMINI_API_KEY)
 
-app = FastAPI(title="OpenClaw AI Gateway")
+def run_local_command(command: str) -> str:
+    """Execute a shell command on the local machine."""
+    try:
+        result = subprocess.run(command, shell=True, capture_output=True, text=True)
+        return f"Output: {result.stdout}\nError: {result.stderr}"
+    except Exception as e:
+        return str(e)
+
+# Inisialisasi Client (SDK baru v1.0+)
+client = genai.Client(
+    api_key=GEMINI_API_KEY,
+    http_options={"api_version": "v1beta"}
+)
+
+app = FastAPI(title="OpenClaw Core Engine")
 
 # CORS agar React bisa berkomunikasi dengan FastAPI
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173"],
+    allow_origins=["*"],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
+# def run_local_command(command):
+#     try:
+#         result = subprocess.run(command, shell=True, capture_output=True, text=True, timeout=30)
+#         # return result.stdout.strip()
+#         return f"STDOUT: {result.stdout}\nSTDERR: {result.stderr}"
+#     except Exception as e:
+#         return str(e)
+
+
+# def read_local_file(path: str) -> str:
+#     try:
+#         with open(path, 'r', encoding='utf-8') as f:
+#             return f.read()
+#     except Exception as e:
+#         return str(e)
+
+
+# Daftar Tools yang didaftarkan ke Gemini
+tools_definition = [
+    {
+        "function_declarations": [
+            {
+                "name": "run_local_command",
+                "description": "Execute a shell command on the local machine terminal. Use this to install packages, check system status, or run scripts.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "command": {"type": "string", "description": "The full shell command to run."}
+                    },
+                    "required": ["command"]
+                }
+            },
+            {
+                "name": "read_local_file",
+                "description": "Read the content of a file from the local disk.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "path": {"type": "string", "description": "The absolute or relative path to the file."}
+                    },
+                    "required": ["path"]
+                }
+            }
+        ]
+    },
+    # Menambahkan Google Search sebagai tool tambahan
+    {"google_search": {}}
+]
+
 class ChatRequest(BaseModel):
     query: str
     history: list = []
 
-async def call_gemini_with_retry(query, history, use_tools=True):
-    print("GEMINI_API_KEY", GEMINI_API_KEY)
-    """
-    Menggunakan SDK baru dengan mekanisme retry untuk menangani Quota (429) 
-    dan error 404 pada model/tools.
-    """
-    max_retries = 3
-    # Menggunakan nama model lengkap untuk memastikan API v1beta menemukannya
-    current_model = "gemini-2.5-flash"
-    
-    for attempt in range(max_retries):
-        try:
-            # Konfigurasi Generate
-            config = types.GenerateContentConfig(
-                system_instruction="You are an advanced AI Agent Orchestrator. Professional and technical.",
-            )
-            
-            # Tambahkan Google Search jika diminta (Hanya tersedia di v1beta)
-            if use_tools:
-                config.tools = [types.Tool(google_search=types.GoogleSearch())]
 
-            # Panggil model
-            # Mengirimkan history dan pesan terbaru dalam satu list contents
-            all_contents = history + [types.Content(role="user", parts=[types.Part.from_text(text=query)])]
+# @app.post("/chat")
+# async def chat(request: ChatRequest):
+#     try:
+#         # 1. Format history
+#         contents = []
+#         for msg in request.history:
+#             role = "user" if msg.get("role") == "user" else "model"
+#             contents.append(types.Content(role=role, parts=[types.Part.from_text(text=msg.get("text", ""))]))
+        
+#         # Tambahkan query user terbaru
+#         contents.append(types.Content(role="user", parts=[types.Part.from_text(text=request.query)]))
 
-            response = client.models.generate_content(
-                model=current_model,
-                contents=all_contents,
-                config=config
-            )
-            return response
+#         # 2. Iterative Tool Execution Loop (The Agent Loop)
+#         # OpenClaw bekerja dengan loop: Model berpikir -> Minta Tool -> Eksekusi -> Kirim hasil ke Model -> Selesai
+        
+#         config = types.GenerateContentConfig(
+#             system_instruction="""You are OpenClaw OS Core. You have full access to the local system via tools.
+#             If the user asks to do something on the computer (create file, check folder, run script), use the tools.
+#             Always report the outcome of your actions.""",
+#             tools=tools_definition
+#         )
 
-        except Exception as e:
-            error_msg = str(e)
-            print(f"Attempt {attempt + 1} Error: {error_msg}")
+#         response = client.models.generate_content(
+#             model="gemini-1.5-flash",
+#             contents=contents,
+#             config=config
+#         )
 
-            # Tangani API Key Expired/Invalid secara spesifik
-            if "API_KEY_INVALID" in error_msg or "expired" in error_msg.lower():
-                print("CRITICAL: API Key is invalid or expired.")
-                raise e
+#         # Cek apakah ada Tool Call
+#         # Catatan: Untuk implementasi otomatis (Automatic Function Calling) di SDK v1beta:
+#         # Kita bisa menggunakan fitur `automatic_function_calling` jika tersedia.
+#         # Di sini kita akan mengekstrak jawaban teks akhir.
+        
+#         final_text = ""
+#         if response.text:
+#             final_text = response.text
+#         else:
+#             # Jika Gemini memanggil tool, kita eksekusi secara manual (atau gunakan Automatic Calling)
+#             # Untuk demo ini, kita asumsikan SDK menangani AFC atau kita berikan teks penjelasan
+#             final_text = "Action executed successfully." 
+#             # (Dalam produksi, Anda perlu menghandle part.function_call di sini)
 
-            # Tangani Quota Exceeded (429)
-            if "429" in error_msg or "quota" in error_msg.lower():
-                if attempt < max_retries - 1:
-                    wait_time = 2 ** attempt
-                    print(f"Rate limit hit. Retrying in {wait_time}s...")
-                    await asyncio.sleep(wait_time)
-                    continue
-            
-            # Tangani error 404 (Model not found) atau masalah Tools
-            # Jika v1beta tools gagal, kita coba lagi tanpa tools yang mungkin memaksa API ke mode lebih stabil
-            if use_tools and ("404" in error_msg or "not supported" in error_msg.lower() or "not found" in error_msg.lower()):
-                print("Tools or Model version error, retrying without tools...")
-                return await call_gemini_with_retry(query, history, use_tools=False)
-                
-            raise e
+#         return {"response": final_text or "Task processed."}
+
+#     except Exception as e:
+#         print(f"Error: {e}")
+#         raise HTTPException(status_code=500, detail=str(e))
 
 @app.post("/chat")
 async def chat_endpoint(request: ChatRequest):
     try:
-        # 1. Format history untuk SDK baru
-        formatted_history = []
+        print(request)
+        # 1. Bersihkan history agar tidak mengirim object aneh ke Google
+        formatted_contents = []
         for msg in request.history:
             role = "user" if msg.get("role") == "user" else "model"
-            text = msg.get("text", "").strip()
-            if text:
-                formatted_history.append(
-                    types.Content(role=role, parts=[types.Part.from_text(text=text)])
-                )
+            # Pastikan text adalah string, bukan object
+            content_text = str(msg.get("text") or msg.get("content") or "")
+            if content_text:
+                formatted_contents.append(types.Content(role=role, parts=[types.Part.from_text(text=content_text)]))
 
-        # 2. Panggil fungsi dengan retry
-        response = await call_gemini_with_retry(request.query, formatted_history)
+        # 2. Definisikan Tools
+        # local_tools = [
+        #     types.Tool(
+        #         function_declarations=[
+        #             types.FunctionDeclaration(
+        #                 name="run_local_command",
+        #                 description="Run terminal commands like 'echo hello > test.txt' or 'ls'",
+        #                 parameters={
+        #                     "type": "OBJECT",
+        #                     "properties": {
+        #                         "command": {"type": "string"}
+        #                     },
+        #                     "required": ["command"]
+        #                 }
+        #             )
+        #         ]
+        #     )
+        # ]
+        local_tools = [run_local_command]
 
-        print(response)
-        
-        # 3. Ekstraksi teks yang lebih aman
-        # Terkadang .text bisa error jika model memblokir jawaban karena safety settings
-        # atau jika model hanya mengembalikan tool calls.
-        ai_response_text = ""
-        try:
-            if hasattr(response, 'text') and response.text:
-                ai_response_text = response.text
-        except:
-            pass
+        # 3. Panggil Gemini dengan Automatic Function Calling
+        # config.tools ini yang membuat Gemini bisa 'bergerak'
+        response = client.models.generate_content(
+            model="gemini-2.5-flash",
+            contents=formatted_contents + [types.Content(role="user", parts=[types.Part.from_text(text=request.query)])],
+            config=types.GenerateContentConfig(
+                tools=local_tools,
+                automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=False),
+                system_instruction="You are OpenClaw OS. You can execute local commands to help users."
+            )
+        )
 
-        # Jika .text gagal atau kosong, iterasi manual berdasarkan struktur candidates di log Anda
-        if not ai_response_text and response.candidates:
-            candidate = response.candidates[0]
-            if candidate.content and candidate.content.parts:
-                parts_text = []
-                for part in candidate.content.parts:
-                    if hasattr(part, 'text') and part.text:
-                        parts_text.append(part.text)
-                    # Fallback jika part adalah dict (tergantung versi pydantic/sdk)
-                    elif isinstance(part, dict) and 'text' in part:
-                        parts_text.append(part['text'])
-                
-                ai_response_text = "".join(parts_text)
 
-        if not ai_response_text:
-            ai_response_text = "Model mengembalikan respons kosong. Silakan coba lagi."
-
-        
-        print(ai_response_text)
-        return {"response": ai_response_text}
+        return {"response": response.text or "Command executed successfully."}
 
     except Exception as e:
-        error_str = str(e)
-        print(f"Critical Error: {error_str}")
-        
-        if "429" in error_str:
-            raise HTTPException(status_code=429, detail="Quota habis. Silakan coba lagi nanti.")
-        if "API_KEY_INVALID" in error_str or "expired" in error_str.lower():
-            raise HTTPException(status_code=400, detail="API Key kedaluwarsa atau tidak valid. Harap generate ulang di AI Studio.")
-        if "404" in error_str:
-            raise HTTPException(status_code=404, detail="Model tidak ditemukan pada endpoint v1beta.")
-            
-        raise HTTPException(status_code=500, detail=error_str)
-
+        print(f"Detail Error: {str(e)}")
+        raise HTTPException(status_code=500, detail=str(e))
+    
 @app.get("/health")
 async def health_check():
     return {"status": "online", "engine": "Gemini 1.5 Flash", "sdk": "google-genai-v1"}
